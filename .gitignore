@@ -1,0 +1,15 @@
+# Private setup docs — never commit
+docs/RAILWAY_SETUP.md
+.env
+.env.*
+!.env.example
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
