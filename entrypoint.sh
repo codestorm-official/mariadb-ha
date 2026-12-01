@@ -24,7 +24,6 @@ mkdir -p "$MARIADB_DATA_DIR" /etc/mysql/conf.d
 chown mysql:mysql "$MARIADB_DATA_DIR" 2>/dev/null || true
 
 # ---------------------------------------------------------------- galera.cnf --
-# One <node> per comma-separated host.
 cluster_address=""
 IFS=','
 for host in $MARIADB_CLUSTER_ADDRESS; do
@@ -43,31 +42,6 @@ if [ -z "$cluster_address" ]; then
     exit 1
 fi
 
-cat > /etc/mysql/conf.d/galera.cnf <<EOF
-# Generated at boot by entrypoint.sh. Edits here are lost on the next deploy.
-
-[mariadb]
-wsrep_on                 = ON
-wsrep_provider           = /usr/lib/galera/libgalera_smm.so
-wsrep_cluster_name       = ${MARIADB_CLUSTER_NAME}
-wsrep_cluster_address    = ${cluster_address}
-wsrep_sst_method         = mariabackup
-wsrep_sst_auth           = root:${MARIADB_ROOT_PASSWORD}
-binlog_format            = ROW
-default_storage_engine   = InnoDB
-innodb_autoinc_lock_mode = 2
-bind-address             = ::
-
-# Logging
-log_error                = /dev/stderr
-EOF
-
-chown mysql:mysql /etc/mysql/conf.d/galera.cnf 2>/dev/null || true
-
-echo "railway-entrypoint: node_id=${MARIADB_NODE_ID} cluster=${MARIADB_CLUSTER_NAME}"
-echo "railway-entrypoint: cluster_address=${cluster_address}"
-
-# ------------------------------------------------------- bootstrap detection --
 # Node 1 bootstraps if no peer is reachable (first boot or full cluster restart).
 # Other nodes always join normally.
 BOOTSTRAP=""
@@ -79,8 +53,8 @@ if [ "$MARIADB_NODE_ID" = "1" ]; then
         [ -n "$host" ] || continue
         # Skip self
         [ "$host" = "mariadb-1.railway.internal" ] && continue
-        if (exec 3<>/dev/tcp/"${host}"/"${PORT}") 2>/dev/null; then
-            exec 3>&- 3<&-
+        if (exec 3<>"/dev/tcp/${host}/${PORT}") 2>/dev/null; then
+            exec 3>&- 3<&- 2>/dev/null || true
             peer_reachable=yes
             echo "railway-entrypoint: peer ${host}:${PORT} is reachable — joining cluster"
             break
@@ -103,8 +77,62 @@ if [ "$MARIADB_NODE_ID" = "1" ]; then
     fi
 fi
 
+# Non-bootstrap nodes: wait for primary to be reachable before starting
+if [ "$MARIADB_NODE_ID" != "1" ]; then
+    PRIMARY_HOST="mariadb-1.railway.internal"
+    echo "railway-entrypoint: waiting for primary ${PRIMARY_HOST}:${PORT} to be reachable"
+    for _ in $(seq 1 60); do
+        if (exec 3<>"/dev/tcp/${PRIMARY_HOST}/${PORT}") 2>/dev/null; then
+            exec 3>&- 3<&- 2>/dev/null || true
+            echo "railway-entrypoint: primary ${PRIMARY_HOST}:${PORT} is reachable"
+            break
+        fi
+        sleep 2
+    done
+fi
+
+# Determine this node's address for Galera
+# Use Railway private domain as node address
+SELF_HOST="${RAILWAY_PRIVATE_DOMAIN:-localhost}"
+
+# Set safe_to_bootstrap=0 on non-bootstrap nodes (only node 1 can bootstrap)
+if [ "$MARIADB_NODE_ID" != "1" ]; then
+    GRASTATE="${MARIADB_DATA_DIR}/grastate.dat"
+    if [ -f "$GRASTATE" ]; then
+        if grep -q "safe_to_bootstrap: 1" "$GRASTATE" 2>/dev/null; then
+            sed -i 's/safe_to_bootstrap: 1/safe_to_bootstrap: 0/' "$GRASTATE"
+            echo "railway-entrypoint: set safe_to_bootstrap=0 in grastate.dat (non-bootstrap node)"
+        fi
+    fi
+fi
+
+cat > /etc/mysql/conf.d/galera.cnf <<EOF
+# Generated at boot by entrypoint.sh. Edits here are lost on the next deploy.
+
+[mariadb]
+wsrep_on                 = ON
+wsrep_provider           = /usr/lib/galera/libgalera_smm.so
+wsrep_cluster_name       = ${MARIADB_CLUSTER_NAME}
+wsrep_cluster_address    = ${cluster_address}
+wsrep_node_address       = ${SELF_HOST}
+wsrep_sst_method         = mariabackup
+wsrep_sst_auth           = root:${MARIADB_ROOT_PASSWORD}
+binlog_format            = ROW
+default_storage_engine   = InnoDB
+innodb_autoinc_lock_mode = 2
+bind-address             = ::
+
+# Logging
+log_error                = /dev/stderr
+EOF
+
+chown mysql:mysql /etc/mysql/conf.d/galera.cnf 2>/dev/null || true
+
+echo "railway-entrypoint: node_id=${MARIADB_NODE_ID} cluster=${MARIADB_CLUSTER_NAME}"
+echo "railway-entrypoint: cluster_address=${cluster_address}"
+echo "railway-entrypoint: node_address=${SELF_HOST}"
+
 # -------------------------------------------------------- export env for image --
-# The official image reads these env vars for initialization.
 export MARIADB_ROOT_PASSWORD
 [ -n "$MARIADB_DATABASE" ] && export MARIADB_DATABASE
 [ -n "$MARIADB_USER" ] && export MARIADB_USER
