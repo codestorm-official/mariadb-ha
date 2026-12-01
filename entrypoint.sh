@@ -103,8 +103,22 @@ if [ "$MARIADB_NODE_ID" != "1" ]; then
 fi
 
 # Determine this node's address for Galera
-# Use Railway private domain as node address
+# Resolve IPv6 address from Railway private domain
 SELF_HOST="${RAILWAY_PRIVATE_DOMAIN:-localhost}"
+SELF_IP6=""
+
+if [ "$SELF_HOST" != "localhost" ]; then
+    # Try to get IPv6 address
+    SELF_IP6="$(getent ahosts "${SELF_HOST}" 2>/dev/null | awk '/STREAM/ {print $1}' | head -1)"
+    if [ -z "$SELF_IP6" ]; then
+        SELF_IP6="$(getent hosts "${SELF_HOST}" 2>/dev/null | awk '{print $1}' | head -1)"
+    fi
+    # Pin hostname to IP if not already in /etc/hosts
+    if [ -n "$SELF_IP6" ] && ! grep -q " ${SELF_HOST}\$" /etc/hosts 2>/dev/null; then
+        echo "${SELF_IP6} ${SELF_HOST}" >> /etc/hosts
+        echo "railway-entrypoint: pinned ${SELF_HOST} to ${SELF_IP6} in /etc/hosts"
+    fi
+fi
 
 # Set safe_to_bootstrap=0 on non-bootstrap nodes (only node 1 can bootstrap)
 if [ "$MARIADB_NODE_ID" != "1" ]; then
