@@ -1,6 +1,13 @@
 #!/bin/sh
-# Render Galera config from environment, determine bootstrap, then hand over to
+# Render Galera config from environment, resolve IPv6, then hand over to
 # the image's own entrypoint.
+#
+# Railway's private network is IPv6-only. Galera needs explicit IPv6 config:
+#   - wsrep_node_address must be the node's IPv6 address in brackets
+#   - gmcast.listen_addr must bind to [::]
+#   - ist.recv_addr and wsrep_sst_receive_address must use IPv6
+#   - [sst] sockopt forces socat to use IPv6
+# Reference: https://binsec.wiki/en/infrastructure-security/high-availability/mariadb-ipv6-only-galera-cluster/
 set -eu
 
 MARIADB_ROOT_PASSWORD="${MARIADB_ROOT_PASSWORD:-}"
@@ -10,45 +17,60 @@ MARIADB_CLUSTER_ADDRESS="${MARIADB_CLUSTER_ADDRESS:-mariadb-1.railway.internal,m
 MARIADB_DATABASE="${MARIADB_DATABASE:-}"
 MARIADB_USER="${MARIADB_USER:-}"
 MARIADB_PASSWORD="${MARIADB_PASSWORD:-}"
-MARIADB_LOG_LEVEL="${MARIADB_LOG_LEVEL:-2}"
 MARIADB_DATA_DIR="${MARIADB_DATA_DIR:-/var/lib/mysql}"
 PORT="${PORT:-3306}"
 
 if [ -z "$MARIADB_ROOT_PASSWORD" ]; then
     MARIADB_ROOT_PASSWORD="$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24)"
     echo "railway-entrypoint: MARIADB_ROOT_PASSWORD was empty; generated one: ${MARIADB_ROOT_PASSWORD}"
-    echo "railway-entrypoint: set MARIADB_ROOT_PASSWORD to control it — this only applies on a first boot"
 fi
 
 mkdir -p "$MARIADB_DATA_DIR" /etc/mysql/conf.d
 chown mysql:mysql "$MARIADB_DATA_DIR" 2>/dev/null || true
 
-# Resolve all cluster hosts to IPv4 (Railway private DNS resolves to IPv6,
-# but Galera needs IPv4 for gcomm communication)
+# ---------------------------------------------------------------- node IPv6 --
+# Resolve this node's Railway private domain to its IPv6 address.
+# Railway DNS resolves *.railway.internal to fd12::/16 (IPv6 ULA).
+SELF_HOST="${RAILWAY_PRIVATE_DOMAIN:-localhost}"
+SELF_IP6=""
+
+if [ "$SELF_HOST" != "localhost" ]; then
+    # getent hosts returns the IPv6 address on Railway
+    SELF_IP6="$(getent hosts "${SELF_HOST}" 2>/dev/null | awk '{print $1}' | head -1)"
+    if [ -z "$SELF_IP6" ]; then
+        # Fallback: read from /proc/net/if_inet6 (global fd00::/8 address)
+        SELF_IP6="$(awk '$4 == "00" && $1 ~ /^fd/ { print $1; exit }' /proc/net/if_inet6 \
+            | sed -E 's/.{4}/&:/g; s/:$//')"
+    fi
+    # Pin hostname to IPv6 in /etc/hosts so all tools (bash /dev/tcp, socat, Galera)
+    # resolve consistently without racing Railway DNS.
+    if [ -n "$SELF_IP6" ] && ! grep -q " ${SELF_HOST}\$" /etc/hosts 2>/dev/null; then
+        echo "${SELF_IP6} ${SELF_HOST}" >> /etc/hosts
+        echo "railway-entrypoint: pinned ${SELF_HOST} to ${SELF_IP6} in /etc/hosts"
+    fi
+fi
+
+if [ -z "$SELF_IP6" ]; then
+    echo "railway-entrypoint: FATAL: could not resolve IPv6 address for ${SELF_HOST}" >&2
+    echo "railway-entrypoint: RAILWAY_PRIVATE_DOMAIN=${RAILWAY_PRIVATE_DOMAIN:-unset}" >&2
+    exit 1
+fi
+
+echo "railway-entrypoint: node_id=${MARIADB_NODE_ID} cluster=${MARIADB_CLUSTER_NAME}"
+echo "railway-entrypoint: node_address=${SELF_HOST} (IPv6: ${SELF_IP6})"
+
+# ---------------------------------------------------------------- cluster --
+# Cluster address uses hostnames — Railway DNS resolves them to IPv6,
+# and Galera connects over IPv6 (matches our [::] listener).
 cluster_address=""
 IFS=','
 for host in $MARIADB_CLUSTER_ADDRESS; do
     host=$(echo "$host" | tr -d '[:space:]')
     [ -n "$host" ] || continue
-    # Try to resolve to IPv4
-    host_ip="$(getent ahostsv4 "${host}" 2>/dev/null | awk '/STREAM/ {print $1}' | head -1)"
-    if [ -z "$host_ip" ]; then
-        host_ip="$(getent hosts "${host}" 2>/dev/null | awk '{print $1}' | head -1)"
-    fi
-    if [ -n "$host_ip" ]; then
-        if [ -z "$cluster_address" ]; then
-            cluster_address="gcomm://${host_ip}"
-        else
-            cluster_address="${cluster_address},${host_ip}"
-        fi
-        echo "railway-entrypoint: resolved ${host} to ${host_ip}"
+    if [ -z "$cluster_address" ]; then
+        cluster_address="gcomm://${host}"
     else
-        if [ -z "$cluster_address" ]; then
-            cluster_address="gcomm://${host}"
-        else
-            cluster_address="${cluster_address},${host}"
-        fi
-        echo "railway-entrypoint: could not resolve ${host}, using hostname"
+        cluster_address="${cluster_address},${host}"
     fi
 done
 unset IFS
@@ -58,28 +80,11 @@ if [ -z "$cluster_address" ]; then
     exit 1
 fi
 
-# Determine this node's IPv4 address for Galera
-SELF_HOST="${RAILWAY_PRIVATE_DOMAIN:-localhost}"
-SELF_IP=""
-
-if [ "$SELF_HOST" != "localhost" ]; then
-    SELF_IP="$(getent ahostsv4 "${SELF_HOST}" 2>/dev/null | awk '/STREAM/ {print $1}' | head -1)"
-    if [ -z "$SELF_IP" ]; then
-        SELF_IP="$(getent hosts "${SELF_HOST}" 2>/dev/null | awk '{print $1}' | head -1)"
-    fi
-    # Pin hostname to IP if not already in /etc/hosts
-    if [ -n "$SELF_IP" ] && ! grep -q " ${SELF_HOST}\$" /etc/hosts 2>/dev/null; then
-        echo "${SELF_IP} ${SELF_HOST}" >> /etc/hosts
-        echo "railway-entrypoint: pinned ${SELF_HOST} to ${SELF_IP} in /etc/hosts"
-    fi
-fi
-
-echo "railway-entrypoint: node_id=${MARIADB_NODE_ID} cluster=${MARIADB_CLUSTER_NAME}"
 echo "railway-entrypoint: cluster_address=${cluster_address}"
-echo "railway-entrypoint: node_address=${SELF_IP:-$SELF_HOST}"
 
-# Node 1 bootstraps if no peer is reachable (first boot or full cluster restart).
-# Other nodes always join normally.
+# ---------------------------------------------------------------- bootstrap --
+# Node 1 bootstraps if no peer is reachable (first boot or full restart).
+# Bootstrap detection probes peers over IPv6 via the pinned /etc/hosts entry.
 BOOTSTRAP=""
 if [ "$MARIADB_NODE_ID" = "1" ]; then
     peer_reachable=no
@@ -87,8 +92,7 @@ if [ "$MARIADB_NODE_ID" = "1" ]; then
     for host in $MARIADB_CLUSTER_ADDRESS; do
         host=$(echo "$host" | tr -d '[:space:]')
         [ -n "$host" ] || continue
-        # Skip self
-        [ "$host" = "mariadb-1.railway.internal" ] && continue
+        case "$host" in "$SELF_HOST") continue ;; esac
         if (exec 3<>"/dev/tcp/${host}/${PORT}") 2>/dev/null; then
             exec 3>&- 3<&- 2>/dev/null || true
             peer_reachable=yes
@@ -101,72 +105,74 @@ if [ "$MARIADB_NODE_ID" = "1" ]; then
     if [ "$peer_reachable" = "no" ]; then
         echo "railway-entrypoint: no peers reachable — bootstrapping new cluster"
         BOOTSTRAP="--wsrep-new-cluster"
-
-        # Ensure grastate.dat allows bootstrap (handles crash recovery)
         GRASTATE="${MARIADB_DATA_DIR}/grastate.dat"
-        if [ -f "$GRASTATE" ]; then
-            if grep -q "safe_to_bootstrap: 0" "$GRASTATE" 2>/dev/null; then
-                sed -i 's/safe_to_bootstrap: 0/safe_to_bootstrap: 1/' "$GRASTATE"
-                echo "railway-entrypoint: set safe_to_bootstrap=1 in grastate.dat"
-            fi
+        if [ -f "$GRASTATE" ] && grep -q "safe_to_bootstrap: 0" "$GRASTATE" 2>/dev/null; then
+            sed -i 's/safe_to_bootstrap: 0/safe_to_bootstrap: 1/' "$GRASTATE"
+            echo "railway-entrypoint: set safe_to_bootstrap=1 in grastate.dat"
         fi
     fi
 fi
 
-# Non-bootstrap nodes: wait for primary to be reachable before starting
+# Non-bootstrap nodes: wait for the primary's Galera port (4567) to come up.
+# Galera on node 1 only starts listening AFTER docker-entrypoint.sh finishes
+# DB initialization (temp server -> init -> real server). Allow up to 5 min.
 if [ "$MARIADB_NODE_ID" != "1" ]; then
-    PRIMARY_HOST="mariadb-1.railway.internal"
-    # Resolve primary to IPv4
-    PRIMARY_IP="$(getent ahostsv4 "${PRIMARY_HOST}" 2>/dev/null | awk '/STREAM/ {print $1}' | head -1)"
-    if [ -z "$PRIMARY_IP" ]; then
-        PRIMARY_IP="$(getent hosts "${PRIMARY_HOST}" 2>/dev/null | awk '{print $1}' | head -1)"
+    PRIMARY_HOST="$(echo "${MARIADB_CLUSTER_ADDRESS}" | cut -d, -f1 | tr -d '[:space:]')"
+    # Pin primary hostname to IPv6 for reliable resolution
+    PRIMARY_IP6="$(getent hosts "${PRIMARY_HOST}" 2>/dev/null | awk '{print $1}' | head -1)"
+    if [ -n "$PRIMARY_IP6" ] && ! grep -q " ${PRIMARY_HOST}\$" /etc/hosts 2>/dev/null; then
+        echo "${PRIMARY_IP6} ${PRIMARY_HOST}" >> /etc/hosts
+        echo "railway-entrypoint: pinned ${PRIMARY_HOST} to ${PRIMARY_IP6} in /etc/hosts"
     fi
-    if [ -n "$PRIMARY_IP" ]; then
-        PRIMARY_HOST="$PRIMARY_IP"
-        echo "railway-entrypoint: using primary IP ${PRIMARY_IP}"
-    fi
-    
-    echo "railway-entrypoint: waiting for primary ${PRIMARY_HOST}:${PORT} to be reachable"
-    for _ in $(seq 1 60); do
-        if (exec 3<>"/dev/tcp/${PRIMARY_HOST}/${PORT}") 2>/dev/null; then
+
+    echo "railway-entrypoint: waiting for primary ${PRIMARY_HOST}:4567 (Galera, IPv6) to be reachable"
+    primary_up=no
+    for _ in $(seq 1 150); do
+        if (exec 3<>"/dev/tcp/${PRIMARY_HOST}/4567") 2>/dev/null; then
             exec 3>&- 3<&- 2>/dev/null || true
-            echo "railway-entrypoint: primary ${PRIMARY_HOST}:${PORT} is reachable"
+            primary_up=yes
+            echo "railway-entrypoint: primary ${PRIMARY_HOST}:4567 is reachable"
             break
         fi
         sleep 2
     done
-fi
+    if [ "$primary_up" = "no" ]; then
+        echo "railway-entrypoint: WARNING: primary ${PRIMARY_HOST}:4567 not reachable after 300s, starting anyway (Galera will retry)"
+    fi
 
-# Set safe_to_bootstrap=0 on non-bootstrap nodes (only node 1 can bootstrap)
-if [ "$MARIADB_NODE_ID" != "1" ]; then
+    # Only node 1 may bootstrap
     GRASTATE="${MARIADB_DATA_DIR}/grastate.dat"
-    if [ -f "$GRASTATE" ]; then
-        if grep -q "safe_to_bootstrap: 1" "$GRASTATE" 2>/dev/null; then
-            sed -i 's/safe_to_bootstrap: 1/safe_to_bootstrap: 0/' "$GRASTATE"
-            echo "railway-entrypoint: set safe_to_bootstrap=0 in grastate.dat (non-bootstrap node)"
-        fi
+    if [ -f "$GRASTATE" ] && grep -q "safe_to_bootstrap: 1" "$GRASTATE" 2>/dev/null; then
+        sed -i 's/safe_to_bootstrap: 1/safe_to_bootstrap: 0/' "$GRASTATE"
+        echo "railway-entrypoint: set safe_to_bootstrap=0 (non-bootstrap node)"
     fi
 fi
 
-# Write galera.cnf
+# ---------------------------------------------------------------- galera.cnf --
 cat > /etc/mysql/conf.d/galera.cnf <<EOF
 # Generated at boot by entrypoint.sh. Edits here are lost on the next deploy.
+# IPv6-only Galera cluster on Railway (private network is IPv6 fd12::/16).
 
 [mariadb]
 wsrep_on                 = ON
 wsrep_provider           = /usr/lib/galera/libgalera_smm.so
 wsrep_cluster_name       = ${MARIADB_CLUSTER_NAME}
 wsrep_cluster_address    = ${cluster_address}
-wsrep_node_address       = ${SELF_IP:-$SELF_HOST}
+wsrep_node_address       = [${SELF_IP6}]
+wsrep_provider_options   = "gmcast.listen_addr=tcp://[::]:4567; ist.recv_addr=[${SELF_IP6}]; evs.suspect_timeout=PT5S"
 wsrep_sst_method         = mariabackup
 wsrep_sst_auth           = root:${MARIADB_ROOT_PASSWORD}
+wsrep_sst_receive_address = [${SELF_IP6}]:4444
 binlog_format            = ROW
 default_storage_engine   = InnoDB
 innodb_autoinc_lock_mode = 2
-bind-address             = ${SELF_IP:-::}
+bind-address             = ::
 
-# Logging
 log_error                = ${MARIADB_DATA_DIR}/mariadb.err
+
+[sst]
+# Force socat to use IPv6 for state snapshot transfers
+sockopt=",pf=ip6"
 EOF
 
 chown mysql:mysql /etc/mysql/conf.d/galera.cnf 2>/dev/null || true
@@ -179,5 +185,4 @@ export MARIADB_ROOT_PASSWORD
 
 echo "railway-entrypoint: starting mariadbd ${BOOTSTRAP}"
 
-# Hand over to the image's own entrypoint, passing bootstrap flag if needed.
 exec docker-entrypoint.sh "$@" $BOOTSTRAP
