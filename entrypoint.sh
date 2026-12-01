@@ -89,6 +89,17 @@ if [ "$MARIADB_NODE_ID" != "1" ]; then
         fi
         sleep 2
     done
+    
+    # Also wait for Galera port 4567 to be ready
+    echo "railway-entrypoint: waiting for primary ${PRIMARY_HOST}:4567 (Galera) to be reachable"
+    for _ in $(seq 1 60); do
+        if (exec 3<>"/dev/tcp/${PRIMARY_HOST}/4567") 2>/dev/null; then
+            exec 3>&- 3<&- 2>/dev/null || true
+            echo "railway-entrypoint: primary ${PRIMARY_HOST}:4567 (Galera) is reachable"
+            break
+        fi
+        sleep 2
+    done
 fi
 
 # Determine this node's address for Galera
@@ -115,6 +126,7 @@ wsrep_provider           = /usr/lib/galera/libgalera_smm.so
 wsrep_cluster_name       = ${MARIADB_CLUSTER_NAME}
 wsrep_cluster_address    = ${cluster_address}
 wsrep_node_address       = ${SELF_HOST}
+wsrep_provider_options   = "gmcast.listen_addr=tcp://[::]:4567"
 wsrep_sst_method         = mariabackup
 wsrep_sst_auth           = root:${MARIADB_ROOT_PASSWORD}
 binlog_format            = ROW
@@ -122,8 +134,9 @@ default_storage_engine   = InnoDB
 innodb_autoinc_lock_mode = 2
 bind-address             = ::
 
-# Logging
-log_error                = /dev/stderr
+# Logging — use /dev/stderr (Railway captures stdout/stderr)
+# Note: MariaDB appends .err to log_error path, so we use a file in data dir
+log_error                = ${MARIADB_DATA_DIR}/mariadb.err
 EOF
 
 chown mysql:mysql /etc/mysql/conf.d/galera.cnf 2>/dev/null || true
