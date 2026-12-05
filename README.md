@@ -25,7 +25,18 @@ MariaDB HA deploys a 3-node Galera cluster on Railway's private network. All thr
 
 ### Implementation Details
 
-Each node runs MariaDB with Galera replication enabled. The entrypoint renders a `galera.cnf` config file with the cluster address, SST auth, and required settings. Node 1 bootstraps a new cluster when no peers are reachable; otherwise all nodes join the existing cluster. The `bind-address` is set to `::` for IPv6 compatibility with Railway's private network.
+Each node runs MariaDB with Galera replication enabled over Railway's IPv6-only private network. The entrypoint renders a `galera.cnf` config tuned for that environment: Galera listens on the IPv6 wildcard (`tcp://[::]:4567`), binds local state-transfer listeners to the node's real interface address, and advertises hostnames so peers always resolve the current address at connect time. Node 1 bootstraps a new cluster when no peers are reachable; the other nodes wait for the primary's Galera port, then join and receive a full State Snapshot Transfer (SST) via mariabackup.
+
+**Deployment timeline — please be patient.** A full cluster takes up to ~10 minutes to become ready, and that is normal:
+
+| Time after deploy | What is happening | What you will see in logs |
+| --- | --- | --- |
+| 0–1 min | `mariadb-1` initializes its volume and bootstraps | `no peers reachable — bootstrapping new cluster` |
+| 0–5 min | `mariadb-2` and `mariadb-3` wait for the primary's Galera port (Railway DNS propagation after a fresh deploy can take minutes) | `waiting for primary mariadb-1.railway.internal:4567` — this can legitimately take up to 300 seconds |
+| 5–8 min | Joiners start, connect over gcomm, and receive a full SST | `connection established`, `mariabackup SST started`, then `Server status change joiner -> synced` |
+| ~8–10 min | Cluster complete | `CLUSTER CHECK node=X size=3 status=Primary state=Synced` |
+
+Do not restart or redeploy the services during this window — each restart resets the wait. The cluster is ready when the `CLUSTER CHECK` log line shows `size=3 state=Synced` on all three nodes. Until then, `mariadb-1` alone can already serve queries (single-node mode), and writes will replicate to the other nodes as soon as they join.
 
 **Default credentials:** Root password is auto-generated via `${{secret(32)}}` on `mariadb-1` and shared with all nodes. Set `MARIADB_ROOT_PASSWORD` before deploy to control it.
 
@@ -64,21 +75,32 @@ print(cursor.fetchall())
 conn.close()
 ```
 
-**Verifying cluster status:**
+**Verifying the cluster (after the ~10 minute window):**
 
 ```sql
-SHOW STATUS LIKE 'wsrep_cluster_size';      -- Should show 3
-SHOW STATUS LIKE 'wsrep_cluster_status';    -- Should show Primary
-SHOW STATUS LIKE 'wsrep_local_state_comment'; -- Should show Synced
+-- From any node — cluster-wide view
+SHOW STATUS LIKE 'wsrep_cluster_size';        -- Should show 3
+SHOW STATUS LIKE 'wsrep_cluster_status';      -- Should show Primary
+
+-- From EACH node — per-node health
+SHOW STATUS LIKE 'wsrep_local_state_comment'; -- Should show Synced on all 3 nodes
+SHOW STATUS LIKE 'wsrep_ready';               -- Should show ON on all 3 nodes
 ```
+
+**Testing replication (multi-master, both directions):**
+
+1. Insert a row on `mariadb-1`
+2. `SELECT` it on `mariadb-2` and `mariadb-3` — it should already be there
+3. Insert another row on `mariadb-2`
+4. `SELECT` on `mariadb-1` and `mariadb-3` — both rows should appear
 
 **Testing failover:**
 
-1. Connect to `mariadb-1` and insert data
-2. Stop `mariadb-1`
-3. Connect to `mariadb-2` — data should be available (written on mariadb-1, replicated)
-4. Insert new data on `mariadb-2`
-5. Restart `mariadb-1` — it rejoins and syncs automatically
+1. Insert a row on `mariadb-1` and confirm it appears on `mariadb-2`
+2. Stop `mariadb-1` (remove its deployment or scale it down)
+3. `SHOW STATUS LIKE 'wsrep_cluster_size'` on `mariadb-2` now shows `2`, and writes still succeed — the cluster continues without the stopped node
+4. Insert a new row on `mariadb-2` while `mariadb-1` is down
+5. Redeploy `mariadb-1` — it rejoins automatically and the row written during the outage appears on it
 
 **Ports:**
 
