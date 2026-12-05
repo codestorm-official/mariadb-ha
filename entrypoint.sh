@@ -84,7 +84,8 @@ echo "railway-entrypoint: cluster_address=${cluster_address}"
 
 # ---------------------------------------------------------------- bootstrap --
 # Node 1 bootstraps if no peer is reachable (first boot or full restart).
-# Bootstrap detection probes peers over IPv6 via the pinned /etc/hosts entry.
+# Peer probes resolve via DNS on every attempt — never pinned, because Railway
+# reassigns IPv6 addresses on every redeploy and a pinned address goes stale.
 BOOTSTRAP=""
 if [ "$MARIADB_NODE_ID" = "1" ]; then
     peer_reachable=no
@@ -118,13 +119,11 @@ fi
 # DB initialization (temp server -> init -> real server). Allow up to 5 min.
 if [ "$MARIADB_NODE_ID" != "1" ]; then
     PRIMARY_HOST="$(echo "${MARIADB_CLUSTER_ADDRESS}" | cut -d, -f1 | tr -d '[:space:]')"
-    # Pin primary hostname to IPv6 for reliable resolution
-    PRIMARY_IP6="$(getent hosts "${PRIMARY_HOST}" 2>/dev/null | awk '{print $1}' | head -1)"
-    if [ -n "$PRIMARY_IP6" ] && ! grep -q " ${PRIMARY_HOST}\$" /etc/hosts 2>/dev/null; then
-        echo "${PRIMARY_IP6} ${PRIMARY_HOST}" >> /etc/hosts
-        echo "railway-entrypoint: pinned ${PRIMARY_HOST} to ${PRIMARY_IP6} in /etc/hosts"
-    fi
 
+    # DO NOT pin peer hostnames to /etc/hosts: Railway assigns a fresh IPv6
+    # address on every restart, so a pinned peer address goes stale the moment
+    # the peer redeploys and connections die forever. Let DNS resolve the
+    # hostname on every attempt instead — it always returns the live address.
     echo "railway-entrypoint: waiting for primary ${PRIMARY_HOST}:4567 (Galera, IPv6) to be reachable"
     primary_up=no
     for _ in $(seq 1 150); do
@@ -168,8 +167,6 @@ default_storage_engine   = InnoDB
 innodb_autoinc_lock_mode = 2
 bind-address             = ::
 
-log_error                = ${MARIADB_DATA_DIR}/mariadb.err
-
 [sst]
 # Force socat to use IPv6 for state snapshot transfers
 sockopt=",pf=ip6"
@@ -182,6 +179,30 @@ export MARIADB_ROOT_PASSWORD
 [ -n "$MARIADB_DATABASE" ] && export MARIADB_DATABASE
 [ -n "$MARIADB_USER" ] && export MARIADB_USER
 [ -n "$MARIADB_PASSWORD" ] && export MARIADB_PASSWORD
+
+# ---------------------------------------------------------------- self-check --
+# Post-start verification (background): once mariadbd answers, log the Galera
+# cluster state to stdout so Railway logs show it without shell access.
+(
+    for _ in $(seq 1 90); do
+        if mariadb --connect-timeout=2 -u root -p"${MARIADB_ROOT_PASSWORD}" \
+            -e "SELECT 1" >/dev/null 2>&1; then
+            sleep 2
+            SIZE="$(mariadb --connect-timeout=2 -u root -p"${MARIADB_ROOT_PASSWORD}" -N \
+                -e "SHOW STATUS LIKE 'wsrep_cluster_size'" 2>/dev/null | awk '{print $2}')"
+            STATUS="$(mariadb --connect-timeout=2 -u root -p"${MARIADB_ROOT_PASSWORD}" -N \
+                -e "SHOW STATUS LIKE 'wsrep_cluster_status'" 2>/dev/null | awk '{print $2}')"
+            STATE="$(mariadb --connect-timeout=2 -u root -p"${MARIADB_ROOT_PASSWORD}" -N \
+                -e "SHOW STATUS LIKE 'wsrep_local_state_comment'" 2>/dev/null | awk '{print $2}')"
+            INCOMING="$(mariadb --connect-timeout=2 -u root -p"${MARIADB_ROOT_PASSWORD}" -N \
+                -e "SHOW STATUS LIKE 'wsrep_incoming_addresses'" 2>/dev/null | awk '{print $2}')"
+            echo "railway-entrypoint: CLUSTER CHECK node=${MARIADB_NODE_ID} size=${SIZE:-?} status=${STATUS:-?} state=${STATE:-?} incoming=${INCOMING:-?}"
+            exit 0
+        fi
+        sleep 5
+    done
+    echo "railway-entrypoint: WARNING: server not answering after 450s (node ${MARIADB_NODE_ID})"
+) &
 
 echo "railway-entrypoint: starting mariadbd ${BOOTSTRAP}"
 
