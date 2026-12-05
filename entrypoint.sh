@@ -1,13 +1,19 @@
 #!/bin/sh
-# Render Galera config from environment, resolve IPv6, then hand over to
+# Render Galera config from environment, resolve addresses, then hand over to
 # the image's own entrypoint.
 #
-# Railway's private network is IPv6-only. Galera needs explicit IPv6 config:
-#   - wsrep_node_address must be the node's IPv6 address in brackets
-#   - gmcast.listen_addr must bind to [::]
-#   - ist.recv_addr and wsrep_sst_receive_address must use IPv6
-#   - [sst] sockopt forces socat to use IPv6
-# Reference: https://binsec.wiki/en/infrastructure-security/high-availability/mariadb-ipv6-only-galera-cluster/
+# Railway private networking rules learned the hard way:
+#   1. The private network is IPv6-only (fd12::/16). Galera must listen on [::].
+#   2. DNS for *.railway.internal can return a STALE address right after a
+#      redeploy (the previous container generation's address) and the platform
+#      may rotate service addresses. A literal DNS-at-boot address therefore
+#      CANNOT be used for local binds (bind fails with EADDRNOTAVAIL) and can
+#      go dead mid-flight for peers.
+#   3. So: local bind addresses come from the container's own interface
+#      (/proc/net/if_inet6), which is always valid. Anything a REMOTE node
+#      connects to uses the hostname, resolved fresh via DNS at connect time.
+#      The gcomm listener binds wildcard [::]:4567, which accepts connections
+#      addressed to any of the node's addresses.
 set -eu
 
 MARIADB_ROOT_PASSWORD="${MARIADB_ROOT_PASSWORD:-}"
@@ -28,40 +34,26 @@ fi
 mkdir -p "$MARIADB_DATA_DIR" /etc/mysql/conf.d
 chown mysql:mysql "$MARIADB_DATA_DIR" 2>/dev/null || true
 
-# ---------------------------------------------------------------- node IPv6 --
-# Resolve this node's Railway private domain to its IPv6 address.
-# Railway DNS resolves *.railway.internal to fd12::/16 (IPv6 ULA).
+# ------------------------------------------------------------- node addresses --
 SELF_HOST="${RAILWAY_PRIVATE_DOMAIN:-localhost}"
-SELF_IP6=""
 
-if [ "$SELF_HOST" != "localhost" ]; then
-    # getent hosts returns the IPv6 address on Railway
-    SELF_IP6="$(getent hosts "${SELF_HOST}" 2>/dev/null | awk '{print $1}' | head -1)"
-    if [ -z "$SELF_IP6" ]; then
-        # Fallback: read from /proc/net/if_inet6 (global fd00::/8 address)
-        SELF_IP6="$(awk '$4 == "00" && $1 ~ /^fd/ { print $1; exit }' /proc/net/if_inet6 \
-            | sed -E 's/.{4}/&:/g; s/:$//')"
-    fi
-    # Pin hostname to IPv6 in /etc/hosts so all tools (bash /dev/tcp, socat, Galera)
-    # resolve consistently without racing Railway DNS.
-    if [ -n "$SELF_IP6" ] && ! grep -q " ${SELF_HOST}\$" /etc/hosts 2>/dev/null; then
-        echo "${SELF_IP6} ${SELF_HOST}" >> /etc/hosts
-        echo "railway-entrypoint: pinned ${SELF_HOST} to ${SELF_IP6} in /etc/hosts"
-    fi
-fi
+# This node's REAL interface IPv6 address (global-scope ULA). Always valid for
+# local binds — unlike a DNS-resolved address, which may be stale or rotated.
+IFACE_IP6="$(awk '$4 == "00" && $1 ~ /^fd/ { print $1; exit }' /proc/net/if_inet6 \
+    | sed -E 's/.{4}/&:/g; s/:$//')"
 
-if [ -z "$SELF_IP6" ]; then
-    echo "railway-entrypoint: FATAL: could not resolve IPv6 address for ${SELF_HOST}" >&2
+if [ -z "$IFACE_IP6" ]; then
+    echo "railway-entrypoint: FATAL: no global fd00::/8 IPv6 address on any interface" >&2
     echo "railway-entrypoint: RAILWAY_PRIVATE_DOMAIN=${RAILWAY_PRIVATE_DOMAIN:-unset}" >&2
     exit 1
 fi
 
 echo "railway-entrypoint: node_id=${MARIADB_NODE_ID} cluster=${MARIADB_CLUSTER_NAME}"
-echo "railway-entrypoint: node_address=${SELF_HOST} (IPv6: ${SELF_IP6})"
+echo "railway-entrypoint: node_name=${SELF_HOST} (iface IPv6: ${IFACE_IP6})"
 
 # ---------------------------------------------------------------- cluster --
-# Cluster address uses hostnames — Railway DNS resolves them to IPv6,
-# and Galera connects over IPv6 (matches our [::] listener).
+# Cluster address uses hostnames — gcomm resolves them via DNS on every
+# (re)connect attempt, so it always reaches the peer's current address.
 cluster_address=""
 IFS=','
 for host in $MARIADB_CLUSTER_ADDRESS; do
@@ -115,8 +107,8 @@ if [ "$MARIADB_NODE_ID" = "1" ]; then
 fi
 
 # Non-bootstrap nodes: wait for the primary's Galera port (4567) to come up.
-# Galera on node 1 only starts listening AFTER docker-entrypoint.sh finishes
-# DB initialization (temp server -> init -> real server). Allow up to 5 min.
+# DNS propagation after a redeploy can take minutes, so allow up to 300s; if it
+# still fails, start anyway — Galera's gcomm retries the join on its own.
 if [ "$MARIADB_NODE_ID" != "1" ]; then
     PRIMARY_HOST="$(echo "${MARIADB_CLUSTER_ADDRESS}" | cut -d, -f1 | tr -d '[:space:]')"
 
@@ -150,18 +142,18 @@ fi
 # ---------------------------------------------------------------- galera.cnf --
 cat > /etc/mysql/conf.d/galera.cnf <<EOF
 # Generated at boot by entrypoint.sh. Edits here are lost on the next deploy.
-# IPv6-only Galera cluster on Railway (private network is IPv6 fd12::/16).
+# IPv6-only Galera cluster on Railway (private network is fd12::/16).
 
 [mariadb]
 wsrep_on                 = ON
 wsrep_provider           = /usr/lib/galera/libgalera_smm.so
 wsrep_cluster_name       = ${MARIADB_CLUSTER_NAME}
 wsrep_cluster_address    = ${cluster_address}
-wsrep_node_address       = [${SELF_IP6}]
-wsrep_provider_options   = "gmcast.listen_addr=tcp://[::]:4567; ist.recv_addr=[${SELF_IP6}]; evs.suspect_timeout=PT5S"
+wsrep_node_address       = [${IFACE_IP6}]
+wsrep_provider_options   = "gmcast.listen_addr=tcp://[::]:4567; ist.recv_addr=[${IFACE_IP6}]; evs.suspect_timeout=PT5S"
 wsrep_sst_method         = mariabackup
 wsrep_sst_auth           = root:${MARIADB_ROOT_PASSWORD}
-wsrep_sst_receive_address = [${SELF_IP6}]:4444
+wsrep_sst_receive_address = ${SELF_HOST}
 binlog_format            = ROW
 default_storage_engine   = InnoDB
 innodb_autoinc_lock_mode = 2
